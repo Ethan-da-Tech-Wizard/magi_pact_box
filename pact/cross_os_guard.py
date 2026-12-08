@@ -46,20 +46,45 @@ HARDCODED_HOME_RE = re.compile(r"""(['"])(?:/home/[a-zA-Z0-9_.-]+|/Users/[a-zA-Z
 
 def list_changed_python_files(repo_root: Path) -> list[Path]:
     """
-    Return changed/untracked Python files relative to ``origin/main`` (or ``HEAD~1``)
-    so pre-push checks focus surgically on what the agent is about to push.
+    Return changed/untracked Python files relative to ``origin/main`` (falling
+    back to ``HEAD~1`` if ``origin/main`` is unavailable) so pre-push checks
+    focus surgically on what the agent is about to push.
     """
     candidates: set[str] = set()
-    cmds = (
+    resolved_root = repo_root.resolve()
+
+    # Try origin/main..HEAD first; fall back to HEAD~1..HEAD if origin/main is missing.
+    diff_cmds = (
         ["git", "diff", "--name-only", "origin/main..HEAD"],
-        ["git", "diff", "--name-only", "HEAD"],
-        ["git", "ls-files", "--others", "--exclude-standard"],
+        ["git", "diff", "--name-only", "HEAD~1..HEAD"],
     )
-    for cmd in cmds:
+    for cmd in diff_cmds:
         try:
             proc = subprocess.run(
                 cmd,
-                cwd=str(repo_root),
+                cwd=str(resolved_root),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    cleaned = line.strip()
+                    if cleaned.endswith(".py"):
+                        candidates.add(cleaned)
+                break
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+    for cmd in (
+        ["git", "diff", "--name-only", "HEAD"],
+        ["git", "ls-files", "--others", "--exclude-standard"],
+    ):
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(resolved_root),
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -73,7 +98,17 @@ def list_changed_python_files(repo_root: Path) -> list[Path]:
         except (OSError, subprocess.SubprocessError):
             continue
 
-    paths = [repo_root / rel for rel in sorted(candidates) if (repo_root / rel).is_file()]
+    paths: list[Path] = []
+    for rel in sorted(candidates):
+        candidate = resolved_root / rel
+        if not candidate.is_file():
+            continue
+        # Guard against symlinks pointing outside the repository root.
+        try:
+            candidate.resolve().relative_to(resolved_root)
+        except ValueError:
+            continue
+        paths.append(candidate)
     return paths
 
 
@@ -90,7 +125,10 @@ def scan_python_file(path: Path, repo_root: Path) -> list[dict[str, Any]]:
     except OSError:
         return issues
 
-    rel_name = path.resolve().relative_to(repo_root.resolve()).as_posix()
+    try:
+        rel_name = path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        rel_name = path.resolve().as_posix()
 
     # Check 1: AST scan for unconditional top-level POSIX-only imports.
     try:
@@ -108,7 +146,7 @@ def scan_python_file(path: Path, repo_root: Path) -> list[dict[str, Any]]:
                                 "message": f"Unconditional top-level 'import {root_mod}' breaks Windows; wrap in try/except ImportError.",
                             }
                         )
-            elif isinstance(node, ast.ImportFrom) and node.module:
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 root_mod = node.module.split(".")[0]
                 if root_mod in POSIX_ONLY_MODULES:
                     issues.append(
@@ -192,17 +230,26 @@ def run_symlink_tmpdir_tests(
         env["TMP"] = str(link_tmp)
 
         for tf in test_files:
-            rel = tf.resolve().relative_to(repo_root.resolve()).as_posix()
+            if not tf.is_file():
+                continue
+            try:
+                rel = tf.resolve().relative_to(repo_root.resolve()).as_posix()
+            except ValueError:
+                rel = tf.resolve().as_posix()
             ran += 1
-            proc = subprocess.run(
-                [sys.executable, "-B", "-m", "unittest", "-q", rel],
-                cwd=str(repo_root),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-B", "-m", "unittest", "-q", rel],
+                    cwd=str(repo_root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                errors.append(f"macOS symlink-TMPDIR test timed out after {timeout}s ({rel})")
+                continue
             if proc.returncode != 0:
                 tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-6:]
                 errors.append(f"macOS symlink-TMPDIR test failed ({rel}): {' | '.join(tail)}")
@@ -229,7 +276,7 @@ def evaluate_cross_os_guard(
         if path.is_file() and path.suffix == ".py":
             static_issues.extend(scan_python_file(path, resolved_root))
 
-    test_files = [p for p in files if p.name.startswith("test_") and p.suffix == ".py"]
+    test_files = [p for p in files if p.is_file() and p.name.startswith("test_") and p.suffix == ".py"]
     sim_res = (
         run_symlink_tmpdir_tests(resolved_root, test_files)
         if run_symlink_sim
@@ -274,7 +321,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run CLI entrypoint."""
     args = build_parser().parse_args(argv)
     repo_root = Path(args.repo).expanduser().resolve()
-    explicit = [Path(f).expanduser().resolve() for f in args.files] if args.files else None
+    explicit = [Path(f).expanduser().resolve() for f in args.files] if args.files is not None else None
     result = evaluate_cross_os_guard(
         repo_root=repo_root,
         explicit_files=explicit,
